@@ -535,6 +535,70 @@ async function runExport(format, onFile) {
   processingHint.style.display = 'none';
 }
 
+// ---------- Minimal ZIP writer (no external library) ----------
+// "Stored" entries only (no compression): JPG/PNG/WebP are already
+// compressed, so Deflate would barely shrink them. Works fully offline.
+const CRC_TABLE = (() => {
+  const t = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
+    t[n] = c >>> 0;
+  }
+  return t;
+})();
+function crc32(u8) {
+  let c = 0xFFFFFFFF;
+  for (let i = 0; i < u8.length; i++) c = CRC_TABLE[(c ^ u8[i]) & 255] ^ (c >>> 8);
+  return (c ^ 0xFFFFFFFF) >>> 0;
+}
+class SimpleZip {
+  constructor() { this.entries = []; }
+  file(name, blob) { this.entries.push({ name, blob }); }
+  async generate() {
+    if (this.entries.length > 65535) throw new Error('Too many files for one ZIP (max. 65,535).');
+    const enc = new TextEncoder();
+    const d = new Date();
+    const dosTime = (d.getHours() << 11) | (d.getMinutes() << 5) | (d.getSeconds() >> 1);
+    const dosDate = ((d.getFullYear() - 1980) << 9) | ((d.getMonth() + 1) << 5) | d.getDate();
+    const body = [], central = [];
+    let offset = 0;
+    for (const e of this.entries) {
+      const data = new Uint8Array(await e.blob.arrayBuffer());
+      const nameBytes = enc.encode(e.name);
+      const crc = crc32(data);
+      const lh = new DataView(new ArrayBuffer(30));
+      lh.setUint32(0, 0x04034b50, true); lh.setUint16(4, 20, true); lh.setUint16(6, 0x0800, true); // bit 11 = UTF-8 names
+      lh.setUint16(8, 0, true); lh.setUint16(10, dosTime, true); lh.setUint16(12, dosDate, true);
+      lh.setUint32(14, crc, true); lh.setUint32(18, data.length, true); lh.setUint32(22, data.length, true);
+      lh.setUint16(26, nameBytes.length, true); lh.setUint16(28, 0, true);
+      const ch = new DataView(new ArrayBuffer(46));
+      ch.setUint32(0, 0x02014b50, true); ch.setUint16(4, 20, true); ch.setUint16(6, 20, true); ch.setUint16(8, 0x0800, true);
+      ch.setUint16(10, 0, true); ch.setUint16(12, dosTime, true); ch.setUint16(14, dosDate, true);
+      ch.setUint32(16, crc, true); ch.setUint32(20, data.length, true); ch.setUint32(24, data.length, true);
+      ch.setUint16(28, nameBytes.length, true); // extra, comment, disk, attributes stay 0
+      ch.setUint32(42, offset, true);
+      body.push(lh.buffer, nameBytes, data);
+      central.push(ch.buffer, nameBytes);
+      offset += 30 + nameBytes.length + data.length;
+      if (offset > 0xFFFFFFFF) throw new Error('The ZIP would exceed 4 GB – please download in smaller batches.');
+    }
+    const cdSize = central.reduce((n, b) => n + (b.byteLength ?? b.length), 0);
+    const end = new DataView(new ArrayBuffer(22));
+    end.setUint32(0, 0x06054b50, true);
+    end.setUint16(8, this.entries.length, true); end.setUint16(10, this.entries.length, true);
+    end.setUint32(12, cdSize, true); end.setUint32(16, offset, true);
+    return new Blob([...body, ...central, end.buffer], { type: 'application/zip' });
+  }
+}
+
+// jpg75_YYYYMMDD-hhmmss.zip (local time)
+function zipFileName() {
+  const d = new Date();
+  const p = (n) => String(n).padStart(2, '0');
+  return `jpg75_${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}.zip`;
+}
+
 function currentExportFormat() {
   return exportFormatToggle.querySelector('.seg-btn.active').dataset.format;
 }
@@ -557,7 +621,7 @@ exportAllBtn.addEventListener('click', async () => {
 
 exportZipBtn.addEventListener('click', async () => {
   const format = currentExportFormat();
-  const zip = new JSZip();
+  const zip = new SimpleZip();
   const usedNames = new Set();
   await runExport(format, (name, blob) => {
     let finalName = name;
@@ -569,11 +633,13 @@ exportZipBtn.addEventListener('click', async () => {
     usedNames.add(finalName);
     zip.file(finalName, blob);
   });
-  const content = await zip.generateAsync({ type: 'blob' });
+  let content;
+  try { content = await zip.generate(); }
+  catch (err) { alert(err.message); return; }
   const url = URL.createObjectURL(content);
   const a = document.createElement('a');
   a.href = url;
-  a.download = `jpg75-${format}.zip`;
+  a.download = zipFileName();
   a.click();
 });
 
@@ -836,6 +902,7 @@ async function handleFiles(files) {
   const workerCount = Math.min(CONCURRENCY, images.length);
   await Promise.all(Array.from({ length: workerCount }, worker));
   processingHint.style.display = 'none';
+  sessScheduleSave();
 }
 
 // ---------- Date reading: EXIF capture date, falling back to file date ----------
@@ -930,30 +997,25 @@ async function getFileDate(file) {
 // We extract the original APP1/Exif segment's raw bytes from the source
 // JPEG and splice them back into the freshly encoded output.
 async function getExifSegment(file) {
-  if (file.type !== 'image/jpeg' && file.type !== 'image/jpg') return null;
   try {
-    const headBuf = await file.slice(0, 16384).arrayBuffer();
+    // Generous head: some cameras/phones put other APPn segments before Exif
+    const headBuf = await file.slice(0, 262144).arrayBuffer();
     const headView = new DataView(headBuf);
-    if (headView.getUint16(0) !== 0xFFD8) return null;
+    if (headBuf.byteLength < 4 || headView.getUint16(0) !== 0xFFD8) return null; // not a JPEG
     let offset = 2;
-    while (offset < headView.byteLength - 4) {
+    while (offset + 4 <= headView.byteLength) {
       const marker = headView.getUint16(offset);
-      if (marker === 0xFFE1) {
-        const segLength = headView.getUint16(offset + 2); // includes the length field itself
-        if (readBytes(headView, offset + 4, 4) !== 'Exif') return null;
+      if ((marker & 0xFF00) !== 0xFF00 || marker === 0xFFDA || marker === 0xFFD9) break; // no metadata after the scan starts
+      const segLength = headView.getUint16(offset + 2); // includes the length field itself
+      if (marker === 0xFFE1 && readBytes(headView, offset + 4, 4) === 'Exif') {
         const totalLength = 2 + segLength; // marker + length field + payload
         if (offset + totalLength <= headBuf.byteLength) {
           return new Uint8Array(headBuf.slice(offset, offset + totalLength));
         }
-        // segment extends beyond what we read (large thumbnail/maker notes) — fetch it fully
         const fullBuf = await file.slice(offset, offset + totalLength).arrayBuffer();
         return new Uint8Array(fullBuf);
-      } else if ((marker & 0xFF00) === 0xFF00) {
-        const segLength = headView.getUint16(offset + 2);
-        offset += 2 + segLength;
-      } else {
-        break;
       }
+      offset += 2 + segLength; // skip other segments (also a non-Exif APP1 such as XMP)
     }
   } catch (err) {
     return null;
@@ -1472,6 +1534,7 @@ function addItem(file, blob, thumbUrl, baseName, index, dateObj, quality, origin
   };
   processed.push(item);
   checkDuplicateFor(item);
+  inspectGps(item);
 
   function resetOriginalView() {
     item.showingOriginal = false;
@@ -1555,16 +1618,7 @@ function addItem(file, blob, thumbUrl, baseName, index, dateObj, quality, origin
 clearAllBtn.addEventListener('click', () => {
   if (processed.length === 0) return;
   if (!confirm(`Remove all ${processed.length} images from the list? This can't be undone.`)) return;
-  processed.forEach(p => {
-    URL.revokeObjectURL(p.url);
-    URL.revokeObjectURL(p.thumbUrl);
-    if (p.originalFileUrl) URL.revokeObjectURL(p.originalFileUrl);
-  });
-  processed = [];
-  list.innerHTML = '';
-  counter = 0;
-  itemCounter = 0;
-  updateBulkButtons();
+  clearList();
 });
 
 resetAllBtn.addEventListener('click', async () => {
@@ -1646,7 +1700,7 @@ downloadAllBtn.addEventListener('click', () => {
 });
 
 allBtn.addEventListener('click', async () => {
-  const zip = new JSZip();
+  const zip = new SimpleZip();
   const usedNames = new Set();
   processed.forEach(p => {
     let name = p.name;
@@ -1658,11 +1712,13 @@ allBtn.addEventListener('click', async () => {
     usedNames.add(name);
     zip.file(name, p.blob);
   });
-  const content = await zip.generateAsync({ type: 'blob' });
+  let content;
+  try { content = await zip.generate(); }
+  catch (err) { alert(err.message); return; }
   const url = URL.createObjectURL(content);
   const a = document.createElement('a');
   a.href = url;
-  a.download = 'jpg75.zip';
+  a.download = zipFileName();
   a.click();
 });
 
@@ -3146,3 +3202,306 @@ async function cmpRunDiff() {
   infoEl.className = 'small';
   infoEl.innerHTML = parts.join('<br>');
 }
+
+
+// =====================================================================
+// GPS diagnostics (per image, in the expanded panel)
+// =====================================================================
+async function inspectGps(item) {
+  try {
+    if (!/^image\/jpe?g$/.test(item.file.type)) return;
+    const seg = await getExifSegment(item.file);
+    let has = false;
+    if (seg) {
+      const map = readExifTagMap(seg, { start: 10, end: seg.length });
+      has = map.has('GPS:0002') && map.has('GPS:0004');
+    }
+    const el = document.createElement('div');
+    el.className = 'item-gps muted small';
+    if (has) el.textContent = '📍 GPS location found in the original and kept in the result.';
+    else if (seg) el.textContent = '📍 The original file contains no GPS location. Android may remove it when images are picked from the gallery or dragged out of it – try "Dateien" and pick the file from its folder.';
+    else el.textContent = 'The original file contains no EXIF data.';
+    item.detailEl.appendChild(el);
+  } catch (e) { /* diagnostics are optional */ }
+}
+
+// =====================================================================
+// Sessions – the last 3 working sessions, stored locally (IndexedDB)
+// =====================================================================
+// A session = the images currently in the list (originals) + all settings
+// + per-image changes (rotation, custom name, watermark switch). It is
+// saved automatically and never leaves this browser.
+const SESS_MAX = 3;
+const sessBox = document.getElementById('sessionsBox');
+const sessList = document.getElementById('sessionsList');
+const sessCount = document.getElementById('sessionsCount');
+const sessDeleteAll = document.getElementById('sessionsDeleteAll');
+let sessCurrentId = null;
+let sessSaveTimer = null;
+let sessBusy = false;                 // true while restoring (suppresses auto-save)
+let sessQueue = Promise.resolve();
+let sessWarned = false;
+
+function sessDbOpen() {
+  return new Promise((resolve, reject) => {
+    if (!window.indexedDB) return reject(new Error('IndexedDB unavailable'));
+    const req = indexedDB.open('jpg75-sessions', 1);
+    req.onupgradeneeded = () => {
+      req.result.createObjectStore('sessions', { keyPath: 'id' });
+      req.result.createObjectStore('files');
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+function sessTx(db, stores, mode, fn) {
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(stores, mode);
+    let result;
+    try { result = fn(tx); } catch (e) { reject(e); return; }
+    tx.oncomplete = () => resolve(result && 'result' in result ? result.result : result);
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error || new Error('aborted'));
+  });
+}
+async function sessGetAll(db) {
+  const recs = await sessTx(db, 'sessions', 'readonly', tx => tx.objectStore('sessions').getAll());
+  return recs.sort((a, b) => b.savedAt - a.savedAt);
+}
+function sessFileRange(id) { return IDBKeyRange.bound(`${id}:`, `${id}:￿`); }
+async function sessDeleteFromDb(db, id) {
+  await sessTx(db, ['sessions', 'files'], 'readwrite', tx => {
+    tx.objectStore('sessions').delete(id);
+    tx.objectStore('files').delete(sessFileRange(id));
+  });
+}
+
+// ---- settings snapshot / restore ----
+const SESS_CARDS = ['qualityCard', 'resizeCard', 'renameCard', 'watermarkCard', 'exportCard'];
+function sessCaptureSettings() {
+  const s = { fields: {}, segments: {}, wmPos: null };
+  SESS_CARDS.forEach(cid => {
+    const card = document.getElementById(cid);
+    card.querySelectorAll('input[id], select[id]').forEach(el => {
+      if (el.type === 'file' || el.type === 'radio') return;
+      s.fields[el.id] = el.type === 'checkbox' ? el.checked : el.value;
+    });
+    card.querySelectorAll('.segment[id]').forEach(seg => {
+      const btns = Array.from(seg.querySelectorAll('.seg-btn'));
+      s.segments[seg.id] = btns.findIndex(b => b.classList.contains('active'));
+    });
+  });
+  const pos = document.querySelector('input[name="wmPos"]:checked');
+  s.wmPos = pos ? pos.value : null;
+  return s;
+}
+function sessApplySettings(s) {
+  if (!s) return;
+  SESS_CARDS.forEach(cid => {
+    const card = document.getElementById(cid);
+    // Segments first (they show/hide dependent fields), then the fields.
+    card.querySelectorAll('.segment[id]').forEach(seg => {
+      const idx = s.segments[seg.id];
+      const btn = seg.querySelectorAll('.seg-btn')[idx];
+      if (btn && !btn.classList.contains('active')) btn.click();
+    });
+    card.querySelectorAll('input[id], select[id]').forEach(el => {
+      if (el.type === 'file' || el.type === 'radio' || !(el.id in s.fields)) return;
+      if (el.type === 'checkbox') {
+        if (el.checked !== s.fields[el.id]) { el.checked = s.fields[el.id]; el.dispatchEvent(new Event('change', { bubbles: true })); }
+      } else {
+        el.value = s.fields[el.id];
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+    });
+  });
+  if (s.wmPos) {
+    const r = document.querySelector(`input[name="wmPos"][value="${s.wmPos}"]`);
+    if (r && !r.checked) { r.checked = true; r.dispatchEvent(new Event('change', { bubbles: true })); }
+  }
+}
+
+// ---- saving ----
+function sessScheduleSave() {
+  if (sessBusy || processed.length === 0) return;
+  clearTimeout(sessSaveTimer);
+  sessSaveTimer = setTimeout(sessSave, 2500);
+}
+function sessSave() {
+  clearTimeout(sessSaveTimer);
+  if (sessBusy || processed.length === 0 || !window.indexedDB) return Promise.resolve();
+  sessQueue = sessQueue.then(sessSaveNow).catch(() => {});
+  return sessQueue;
+}
+async function sessSaveNow() {
+  if (sessBusy || processed.length === 0) return;
+  let db;
+  const isNew = !sessCurrentId;
+  if (isNew) sessCurrentId = Date.now();
+  const id = sessCurrentId;
+  try {
+    db = await sessDbOpen();
+    const items = [];
+    let total = 0;
+    for (const p of processed) {
+      if (p.sessId !== id) {
+        const key = `${id}:${Math.random().toString(36).slice(2, 10)}`;
+        await sessTx(db, 'files', 'readwrite', tx => {
+          tx.objectStore('files').put({ blob: p.file, name: p.file.name, type: p.file.type, lastModified: p.file.lastModified }, key);
+        });
+        p.sessKey = key; p.sessId = id;
+      }
+      total += p.file.size;
+      items.push({
+        key: p.sessKey, name: p.file.name, size: p.file.size,
+        rotation: p.rotation, watermark: p.watermark !== false,
+        customName: p.customName, nameLocked: p.nameLocked
+      });
+    }
+    // Drop stored originals of images that were removed from the list
+    const keep = new Set(items.map(i => i.key));
+    await sessTx(db, 'files', 'readwrite', tx => {
+      const store = tx.objectStore('files');
+      const req = store.getAllKeys(sessFileRange(id));
+      req.onsuccess = () => req.result.forEach(k => { if (!keep.has(k)) store.delete(k); });
+    });
+    await sessTx(db, 'sessions', 'readwrite', tx => {
+      tx.objectStore('sessions').put({ id, savedAt: Date.now(), settings: sessCaptureSettings(), items, totalBytes: total });
+    });
+    // Keep only the newest SESS_MAX sessions
+    const all = await sessGetAll(db);
+    for (const rec of all.slice(SESS_MAX)) { if (rec.id !== id) await sessDeleteFromDb(db, rec.id); }
+    db.close();
+  } catch (err) {
+    if (db) db.close();
+    // Storage full: free the oldest other session and try again once
+    if (err && err.name === 'QuotaExceededError') {
+      try {
+        const db2 = await sessDbOpen();
+        const others = (await sessGetAll(db2)).filter(r => r.id !== id);
+        if (others.length) {
+          await sessDeleteFromDb(db2, others[others.length - 1].id);
+          db2.close();
+          processed.forEach(p => { p.sessId = null; });
+          return sessSaveNow();
+        }
+        db2.close();
+      } catch (e) { /* fall through */ }
+      if (!sessWarned) { sessWarned = true; showToast('Session could not be saved – browser storage is full'); }
+    }
+    if (isNew) { sessCurrentId = null; processed.forEach(p => { p.sessId = null; }); }
+  }
+  sessRender();
+}
+
+// ---- restoring / deleting ----
+function clearList() {
+  processed.forEach(p => {
+    URL.revokeObjectURL(p.url);
+    URL.revokeObjectURL(p.thumbUrl);
+    if (p.originalFileUrl) URL.revokeObjectURL(p.originalFileUrl);
+  });
+  processed = [];
+  list.innerHTML = '';
+  counter = 0;
+  itemCounter = 0;
+  openItemId = null;
+  sessCurrentId = null;
+  updateBulkButtons();
+}
+
+async function sessRestore(rec) {
+  if (processed.length > 0 && !confirm('Replace the current list with this saved session?')) return;
+  sessBusy = true;
+  clearTimeout(sessSaveTimer);
+  try {
+    const db = await sessDbOpen();
+    const entries = [];
+    for (const it of rec.items) {
+      const f = await sessTx(db, 'files', 'readonly', tx => tx.objectStore('files').get(it.key));
+      if (f && f.blob) entries.push({ it, file: new File([f.blob], f.name, { type: f.type, lastModified: f.lastModified }) });
+    }
+    db.close();
+    if (!entries.length) { showToast('This session has no stored images'); return; }
+    clearList();
+    sessApplySettings(rec.settings);
+    sessCurrentId = rec.id;
+    await handleFiles(entries.map(e => e.file));
+    const byFile = new Map(entries.map(e => [e.file, e.it]));
+    for (const p of processed) {
+      const st = byFile.get(p.file);
+      if (!st) continue;
+      p.sessKey = st.key; p.sessId = rec.id;
+      p.rotation = st.rotation || 0;
+      p.watermark = st.watermark !== false;
+      if (p.wmCheckEl) p.wmCheckEl.checked = p.watermark;
+      p.customName = st.customName || null;
+      p.nameLocked = !!st.nameLocked;
+      if (p.renameInputEl && p.customName) p.renameInputEl.value = p.customName;
+      if (p.renameLockEl) p.renameLockEl.checked = p.nameLocked;
+      if (p.rotation !== 0 || !p.watermark) await reencodeItem(p);
+    }
+    updateAllNames();
+    showToast('Session restored');
+  } catch (err) {
+    showToast('Could not restore this session');
+  } finally {
+    sessBusy = false;
+  }
+  sessSave(); // refreshes the timestamp of the restored session
+}
+
+async function sessDelete(rec) {
+  if (!confirm('Delete this saved session?')) return;
+  try {
+    const db = await sessDbOpen();
+    await sessDeleteFromDb(db, rec.id);
+    db.close();
+  } catch (e) { /* ignore */ }
+  if (sessCurrentId === rec.id) { sessCurrentId = null; processed.forEach(p => { p.sessId = null; }); }
+  sessRender();
+}
+sessDeleteAll.addEventListener('click', async () => {
+  if (!confirm('Delete all saved sessions?')) return;
+  try {
+    const db = await sessDbOpen();
+    for (const rec of await sessGetAll(db)) await sessDeleteFromDb(db, rec.id);
+    db.close();
+  } catch (e) { /* ignore */ }
+  sessCurrentId = null; processed.forEach(p => { p.sessId = null; });
+  sessRender();
+});
+
+// ---- panel ----
+async function sessRender() {
+  let recs = [];
+  try { const db = await sessDbOpen(); recs = await sessGetAll(db); db.close(); } catch (e) { /* no storage */ }
+  sessBox.style.display = recs.length ? '' : 'none';
+  sessCount.textContent = recs.length;
+  sessList.innerHTML = '';
+  recs.forEach(rec => {
+    const row = document.createElement('div');
+    row.className = 'sess-row';
+    const info = document.createElement('div');
+    info.className = 'sess-info';
+    const when = new Date(rec.savedAt).toLocaleString();
+    const n = rec.items.length;
+    info.innerHTML = `<strong>${cmpEsc(when)}</strong>${rec.id === sessCurrentId ? ' <span class="sess-current">current</span>' : ''}<br>` +
+      `<span class="muted small">${n} image${n === 1 ? '' : 's'} · ${formatSize(rec.totalBytes)}</span>`;
+    const restore = document.createElement('button');
+    restore.type = 'button'; restore.className = 'sess-btn'; restore.textContent = 'Restore';
+    restore.addEventListener('click', () => sessRestore(rec));
+    const del = document.createElement('button');
+    del.type = 'button'; del.className = 'sess-btn sess-del'; del.title = 'Delete this session'; del.textContent = '🗑';
+    del.addEventListener('click', () => sessDelete(rec));
+    row.append(info, restore, del);
+    sessList.appendChild(row);
+  });
+}
+
+// Any change (setting, rename, rotate, add/remove …) schedules a save
+['input', 'change', 'click'].forEach(ev => document.addEventListener(ev, sessScheduleSave, true));
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') sessSave(); });
+window.addEventListener('pagehide', () => { sessSave(); });
+sessRender();

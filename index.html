@@ -39,6 +39,13 @@
 
 <p class="intro">Converts any image to a JPG at reduced quality — entirely in your browser. Nothing is uploaded.</p>
 
+<details class="sessions" id="sessionsBox" style="display:none;">
+  <summary>Saved sessions (<span id="sessionsCount">0</span>)</summary>
+  <p class="muted small">The last 3 sessions (settings and original images) are saved automatically – only in this browser, nothing is uploaded. Restoring replaces the current list.</p>
+  <div id="sessionsList"></div>
+  <button type="button" class="sess-btn sess-del-all" id="sessionsDeleteAll">Delete all</button>
+</details>
+
 <div class="mobile-only">
   <div class="segment" id="sourceToggle">
     <button type="button" class="seg-btn active" data-mode="images">Bilder</button>
@@ -323,7 +330,7 @@
 
 <div class="toast" id="toast"></div>
 
-<footer>JPG75 is Enough · v1.13.0</footer>
+<footer>JPG75 is Enough · v1.14.0</footer>
 
 <div class="modal-bg" id="modalCompare">
   <div class="modal modal-wide">
@@ -358,7 +365,7 @@
     </div>
     <div class="modal-body">
       <p><strong>JPG75 is Enough</strong></p>
-      <p class="muted">Version <span id="aboutVersion">1.13.0</span></p>
+      <p class="muted">Version <span id="aboutVersion">1.14.0</span></p>
       <p>Converts images to JPG at reduced quality — entirely in your browser. No files are ever uploaded to a server; everything happens locally on this device.</p>
       <p class="muted small">EXIF metadata (capture date, camera model, orientation, etc.) is preserved through the conversion when the source file has it.</p>
     </div>
@@ -400,7 +407,6 @@
   </div>
 </div>
 
-<script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
 <script src="app.js"></script>
 
 </body>
