@@ -524,7 +524,7 @@ async function runExport(format, onFile) {
     while (nextIndex < items.length) {
       const p = items[nextIndex++];
       const blob = await buildExportBlob(p, format);
-      onFile(exportName(p, format), blob);
+      onFile(exportName(p, format), blob, p);
       completed++;
       processingHint.textContent = `Exporting ${completed} of ${total}…`;
     }
@@ -554,33 +554,52 @@ function crc32(u8) {
 }
 class SimpleZip {
   constructor() { this.entries = []; }
-  file(name, blob) { this.entries.push({ name, blob }); }
+  // date (optional): used for the file's timestamps inside the ZIP (modified, accessed, created)
+  file(name, blob, date) { this.entries.push({ name, blob, date: date instanceof Date && !isNaN(date) ? date : new Date() }); }
   async generate() {
     if (this.entries.length > 65535) throw new Error('Too many files for one ZIP (max. 65,535).');
     const enc = new TextEncoder();
-    const d = new Date();
-    const dosTime = (d.getHours() << 11) | (d.getMinutes() << 5) | (d.getSeconds() >> 1);
-    const dosDate = ((d.getFullYear() - 1980) << 9) | ((d.getMonth() + 1) << 5) | d.getDate();
     const body = [], central = [];
     let offset = 0;
     for (const e of this.entries) {
       const data = new Uint8Array(await e.blob.arrayBuffer());
       const nameBytes = enc.encode(e.name);
       const crc = crc32(data);
+      // Classic DOS timestamp (local time, 2 s precision; valid 1980-2107)
+      const d = e.date;
+      const y = Math.min(2107, Math.max(1980, d.getFullYear()));
+      const dosTime = (d.getHours() << 11) | (d.getMinutes() << 5) | (d.getSeconds() >> 1);
+      const dosDate = ((y - 1980) << 9) | ((d.getMonth() + 1) << 5) | d.getDate();
+      // Extra fields: Extended Timestamp (0x5455, Unix) + NTFS (0x000A, incl. creation time)
+      const unix = Math.floor(d.getTime() / 1000) >>> 0;
+      const ft = (BigInt(d.getTime()) + 11644473600000n) * 10000n; // Windows FILETIME
+      const utLocal = new DataView(new ArrayBuffer(17));
+      utLocal.setUint16(0, 0x5455, true); utLocal.setUint16(2, 13, true); utLocal.setUint8(4, 7);
+      utLocal.setUint32(5, unix, true); utLocal.setUint32(9, unix, true); utLocal.setUint32(13, unix, true);
+      const utCentral = new DataView(new ArrayBuffer(9));
+      utCentral.setUint16(0, 0x5455, true); utCentral.setUint16(2, 5, true); utCentral.setUint8(4, 1);
+      utCentral.setUint32(5, unix, true);
+      const ntfs = new DataView(new ArrayBuffer(36));
+      ntfs.setUint16(0, 0x000A, true); ntfs.setUint16(2, 32, true);
+      ntfs.setUint16(8, 1, true); ntfs.setUint16(10, 24, true);
+      ntfs.setBigUint64(12, ft, true); ntfs.setBigUint64(20, ft, true); ntfs.setBigUint64(28, ft, true); // modified, accessed, created
+      const extraLocal = new Uint8Array(53); extraLocal.set(new Uint8Array(utLocal.buffer), 0); extraLocal.set(new Uint8Array(ntfs.buffer), 17);
+      const extraCentral = new Uint8Array(45); extraCentral.set(new Uint8Array(utCentral.buffer), 0); extraCentral.set(new Uint8Array(ntfs.buffer), 9);
+
       const lh = new DataView(new ArrayBuffer(30));
       lh.setUint32(0, 0x04034b50, true); lh.setUint16(4, 20, true); lh.setUint16(6, 0x0800, true); // bit 11 = UTF-8 names
       lh.setUint16(8, 0, true); lh.setUint16(10, dosTime, true); lh.setUint16(12, dosDate, true);
       lh.setUint32(14, crc, true); lh.setUint32(18, data.length, true); lh.setUint32(22, data.length, true);
-      lh.setUint16(26, nameBytes.length, true); lh.setUint16(28, 0, true);
+      lh.setUint16(26, nameBytes.length, true); lh.setUint16(28, extraLocal.length, true);
       const ch = new DataView(new ArrayBuffer(46));
       ch.setUint32(0, 0x02014b50, true); ch.setUint16(4, 20, true); ch.setUint16(6, 20, true); ch.setUint16(8, 0x0800, true);
       ch.setUint16(10, 0, true); ch.setUint16(12, dosTime, true); ch.setUint16(14, dosDate, true);
       ch.setUint32(16, crc, true); ch.setUint32(20, data.length, true); ch.setUint32(24, data.length, true);
-      ch.setUint16(28, nameBytes.length, true); // extra, comment, disk, attributes stay 0
+      ch.setUint16(28, nameBytes.length, true); ch.setUint16(30, extraCentral.length, true); // comment, disk, attributes stay 0
       ch.setUint32(42, offset, true);
-      body.push(lh.buffer, nameBytes, data);
-      central.push(ch.buffer, nameBytes);
-      offset += 30 + nameBytes.length + data.length;
+      body.push(lh.buffer, nameBytes, extraLocal, data);
+      central.push(ch.buffer, nameBytes, extraCentral);
+      offset += 30 + nameBytes.length + extraLocal.length + data.length;
       if (offset > 0xFFFFFFFF) throw new Error('The ZIP would exceed 4 GB – please download in smaller batches.');
     }
     const cdSize = central.reduce((n, b) => n + (b.byteLength ?? b.length), 0);
@@ -730,7 +749,7 @@ exportZipBtn.addEventListener('click', async () => {
   const format = currentExportFormat();
   const zip = new SimpleZip();
   const usedNames = new Set();
-  await runExport(format, (name, blob) => {
+  await runExport(format, (name, blob, p) => {
     let finalName = name;
     let i = 1;
     while (usedNames.has(finalName)) {
@@ -738,7 +757,7 @@ exportZipBtn.addEventListener('click', async () => {
       i++;
     }
     usedNames.add(finalName);
-    zip.file(finalName, blob);
+    zip.file(finalName, blob, p.dateObj);
   });
   let content;
   try { content = await zip.generate(); }
@@ -1841,7 +1860,7 @@ allBtn.addEventListener('click', async () => {
       i++;
     }
     usedNames.add(name);
-    zip.file(name, p.blob);
+    zip.file(name, p.blob, p.dateObj);
   });
   let content;
   try { content = await zip.generate(); }

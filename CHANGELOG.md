@@ -1,5 +1,9 @@
 # Changelog
 
+### 1.16.0 — 2026-12-01 — Photo date on files in ZIPs
+- Files in "Download all as ZIP" and "Export all as ZIP" now get the photo's date (EXIF capture date, else the original file's date) as modified, accessed and created time instead of the download time; written as ZIP timestamp plus NTFS and Unix extra fields so that unpackers like 7-Zip can restore the creation date
+- Note: single downloads cannot carry a date because browsers always save them with the download time
+
 ### 1.15.0 — 2026-12-01 — Load ZIP files with images
 - Added loading of **ZIP files** that contain images (file picker, drag & drop, "Dateien" mode on Android): the original image bytes stay untouched, so metadata like GPS location is preserved
 - Built-in ZIP reader (stored + Deflate, ZIP64) without any library; images are unpacked one by one to keep memory usage low
