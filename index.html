@@ -55,8 +55,8 @@
 </div>
 
 <div class="drop" id="drop">
-  <p><strong>Tap to choose images</strong><br>or drag and drop them here</p>
-  <input type="file" id="fileInput" accept="image/*" multiple>
+  <p><strong>Tap to choose images</strong><br>or drag and drop them here<br><span class="muted small">ZIP files with images work too</span></p>
+  <input type="file" id="fileInput" accept="image/*,.zip,application/zip,application/x-zip-compressed" multiple>
 </div>
 <button type="button" class="paste-btn mobile-only" id="pasteBtn">📋 Paste image from clipboard</button>
 <p class="segment-hint desktop-only">Or paste from clipboard with Ctrl+V / Cmd+V.</p>
@@ -330,7 +330,7 @@
 
 <div class="toast" id="toast"></div>
 
-<footer>JPG75 is Enough · v1.14.0</footer>
+<footer>JPG75 is Enough · v1.15.0</footer>
 
 <div class="modal-bg" id="modalCompare">
   <div class="modal modal-wide">
@@ -365,7 +365,7 @@
     </div>
     <div class="modal-body">
       <p><strong>JPG75 is Enough</strong></p>
-      <p class="muted">Version <span id="aboutVersion">1.14.0</span></p>
+      <p class="muted">Version <span id="aboutVersion">1.15.0</span></p>
       <p>Converts images to JPG at reduced quality — entirely in your browser. No files are ever uploaded to a server; everything happens locally on this device.</p>
       <p class="muted small">EXIF metadata (capture date, camera model, orientation, etc.) is preserved through the conversion when the source file has it.</p>
     </div>

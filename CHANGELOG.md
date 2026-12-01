@@ -1,5 +1,12 @@
 # Changelog
 
+### 1.15.0 — 2026-12-01 — Load ZIP files with images
+- Added loading of **ZIP files** that contain images (file picker, drag & drop, "Dateien" mode on Android): the original image bytes stay untouched, so metadata like GPS location is preserved
+- Built-in ZIP reader (stored + Deflate, ZIP64) without any library; images are unpacked one by one to keep memory usage low
+- Images from sub-folders get the folder name(s) appended to their name (`photo_Holiday_Day1.jpg`); non-image files, `__MACOSX` and hidden entries are skipped, with a short summary after loading
+- Password-protected ZIPs show a notice instead of loading
+- The GPS hint in the image panel now also suggests loading a ZIP; the file picker accepts `.zip` on desktop
+
 ### 1.14.0 — 2026-11-28 — Saved sessions, ZIP names, GPS check
 - Added **Saved sessions**: the last 3 working sessions (all settings, the original images, and per-image rotation / custom names / watermark switch) are stored automatically in this browser (IndexedDB) and listed in a collapsed area above the drop zone. Each session can be restored (replaces the current list) or deleted; "Delete all" clears everything. Nothing is uploaded; if the browser storage is full, the oldest session is dropped first
 - ZIP downloads are now named `jpg75_YYYYMMDD-hhmmss.zip` (local time), for both the JPG ZIP and the PNG/WebP export ZIP

@@ -592,6 +592,113 @@ class SimpleZip {
   }
 }
 
+// ---------- ZIP reader (no external library) ----------
+// Lets you load ZIP files that contain images. The bytes of each image stay
+// untouched, so metadata such as GPS is kept (browsers/Android often strip it
+// from images picked directly from the gallery). Only the ZIP's directory is
+// read up front; each image is unpacked on demand, one by one.
+const ZIP_IMAGE_TYPES = {
+  jpg: 'image/jpeg', jpeg: 'image/jpeg', jpe: 'image/jpeg', png: 'image/png', webp: 'image/webp',
+  gif: 'image/gif', bmp: 'image/bmp', avif: 'image/avif', heic: 'image/heic', heif: 'image/heif'
+};
+function isZipFile(f) {
+  return !f.type.startsWith('image/') && (/\.zip$/i.test(f.name) || /^application\/(x-)?zip(-compressed)?$/.test(f.type));
+}
+function zipDecodeName(bytes) {
+  try { return new TextDecoder('utf-8', { fatal: true }).decode(bytes); }
+  catch (e) { return new TextDecoder('windows-1252').decode(bytes); } // legacy (non-UTF-8) names
+}
+function zipDosToMs(dosDate, dosTime) {
+  if ((dosDate >> 9) < 10) return null; // empty or default 1980 dates: use the ZIP file's own date instead
+  return new Date(1980 + (dosDate >> 9), ((dosDate >> 5) & 15) - 1, dosDate & 31, dosTime >> 11, (dosTime >> 5) & 63, (dosTime & 31) * 2).getTime();
+}
+
+// Reads the central directory and returns the image entries (not yet unpacked).
+async function listZipImages(file) {
+  const size = file.size;
+  const tailLen = Math.min(size, 65535 + 22 + 20);
+  const tail = new DataView(await file.slice(size - tailLen).arrayBuffer());
+  let eocd = -1;
+  for (let i = tail.byteLength - 22; i >= 0; i--) {
+    if (tail.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
+  }
+  if (eocd < 0) throw new Error('Not a ZIP file');
+  let count = tail.getUint16(eocd + 10, true);
+  let cdSize = tail.getUint32(eocd + 12, true);
+  let cdOffset = tail.getUint32(eocd + 16, true);
+  if (count === 0xFFFF || cdSize === 0xFFFFFFFF || cdOffset === 0xFFFFFFFF) { // ZIP64
+    const loc = eocd - 20;
+    if (loc >= 0 && tail.getUint32(loc, true) === 0x07064b50) {
+      const z64Off = Number(tail.getBigUint64(loc + 8, true));
+      const z64 = new DataView(await file.slice(z64Off, z64Off + 56).arrayBuffer());
+      if (z64.getUint32(0, true) === 0x06064b50) {
+        count = Number(z64.getBigUint64(32, true));
+        cdSize = Number(z64.getBigUint64(40, true));
+        cdOffset = Number(z64.getBigUint64(48, true));
+      }
+    }
+  }
+  const cd = new DataView(await file.slice(cdOffset, cdOffset + cdSize).arrayBuffer());
+  const cdBytes = new Uint8Array(cd.buffer);
+  const out = { images: [], skipped: 0, encrypted: 0 };
+  let p = 0;
+  while (p + 46 <= cd.byteLength && cd.getUint32(p, true) === 0x02014b50) {
+    const flags = cd.getUint16(p + 8, true), method = cd.getUint16(p + 10, true);
+    const dosTime = cd.getUint16(p + 12, true), dosDate = cd.getUint16(p + 14, true);
+    let compSize = cd.getUint32(p + 20, true), usize = cd.getUint32(p + 24, true);
+    const nLen = cd.getUint16(p + 28, true), eLen = cd.getUint16(p + 30, true), cLen = cd.getUint16(p + 32, true);
+    let offset = cd.getUint32(p + 42, true);
+    const name = zipDecodeName(cdBytes.subarray(p + 46, p + 46 + nLen)).replace(/\\/g, '/');
+    if (usize === 0xFFFFFFFF || compSize === 0xFFFFFFFF || offset === 0xFFFFFFFF) { // ZIP64 extra field
+      let q = p + 46 + nLen;
+      const end = q + eLen;
+      while (q + 4 <= end) {
+        const id = cd.getUint16(q, true), len = cd.getUint16(q + 2, true);
+        if (id === 0x0001) {
+          let r = q + 4;
+          if (usize === 0xFFFFFFFF) { usize = Number(cd.getBigUint64(r, true)); r += 8; }
+          if (compSize === 0xFFFFFFFF) { compSize = Number(cd.getBigUint64(r, true)); r += 8; }
+          if (offset === 0xFFFFFFFF) { offset = Number(cd.getBigUint64(r, true)); r += 8; }
+        }
+        q += 4 + len;
+      }
+    }
+    p += 46 + nLen + eLen + cLen;
+
+    if (name.endsWith('/')) continue; // folder entry
+    const parts = name.split('/').filter(Boolean);
+    const base = parts[parts.length - 1];
+    if (!base || parts.some(x => x === '__MACOSX' || x.startsWith('.'))) continue; // macOS/hidden leftovers
+    const m = /^(.*)\.([A-Za-z0-9]+)$/.exec(base);
+    const type = m && ZIP_IMAGE_TYPES[m[2].toLowerCase()];
+    if (!type) { out.skipped++; continue; }
+    if (flags & 1) { out.encrypted++; continue; }
+    if (method !== 0 && method !== 8) { out.skipped++; continue; }
+    // Images in sub-folders get the folder path appended: Holiday/Day1/photo.jpg -> photo_Holiday_Day1.jpg
+    const folders = parts.slice(0, -1).map(x => x.replace(/[\\/:*?"<>|\x00-\x1f]/g, '_'));
+    const outName = m[1] + (folders.length ? '_' + folders.join('_') : '') + '.' + m[2];
+    out.images.push({
+      zipFile: file, name: outName, type, method, compSize, offset,
+      lastModified: zipDosToMs(dosDate, dosTime) ?? file.lastModified
+    });
+  }
+  return out;
+}
+
+// Unpacks one entry into a File (stored entries are just a slice of the ZIP – no copy).
+async function extractZipEntry(it) {
+  const lh = new DataView(await it.zipFile.slice(it.offset, it.offset + 30).arrayBuffer());
+  if (lh.getUint32(0, true) !== 0x04034b50) throw new Error('Damaged ZIP entry');
+  const start = it.offset + 30 + lh.getUint16(26, true) + lh.getUint16(28, true);
+  const raw = it.zipFile.slice(start, start + it.compSize);
+  let blob = raw;
+  if (it.method === 8) {
+    if (typeof DecompressionStream === 'undefined') throw new Error('This browser cannot unpack compressed ZIPs');
+    blob = await new Response(raw.stream().pipeThrough(new DecompressionStream('deflate-raw'))).blob();
+  }
+  return new File([blob], it.name, { type: it.type, lastModified: it.lastModified });
+}
+
 // jpg75_YYYYMMDD-hhmmss.zip (local time)
 function zipFileName() {
   const d = new Date();
@@ -796,7 +903,7 @@ infoBtn.addEventListener('click', () => modalBg.classList.add('open'));
 // ---------- Source toggle: Bilder (photo picker) vs Dateien (file browser) ----------
 const hints = {
   images: "Photo picker — fast, but original file names aren't preserved on Android.",
-  files: 'File browser — pick "Files"/"My Files" (not Google Photos) to keep original file names.'
+  files: 'File browser — pick "Files"/"My Files" (not Google Photos) to keep original file names. ZIP files with images work too and keep all metadata (e.g. GPS).'
 };
 sourceToggle.addEventListener('click', (e) => {
   const btn = e.target.closest('.seg-btn');
@@ -879,29 +986,53 @@ const processingHint = document.getElementById('processingHint');
 const CONCURRENCY = 3;
 
 async function handleFiles(files) {
-  const images = Array.from(files).filter(f => f.type.startsWith('image/'));
-  if (images.length === 0) {
-    alert('Please choose image files.');
+  const all = Array.from(files);
+  const queue = all.filter(f => f.type.startsWith('image/')); // plain images; ZIP entries are added below
+  const zip = { count: 0, found: 0, skipped: 0, encrypted: 0, failed: 0 };
+  for (const z of all.filter(isZipFile)) {
+    try {
+      const r = await listZipImages(z);
+      queue.push(...r.images);
+      zip.count++; zip.found += r.images.length; zip.skipped += r.skipped; zip.encrypted += r.encrypted;
+    } catch (err) {
+      alert(`Could not read "${z.name}" as a ZIP file.`);
+    }
+  }
+  if (queue.length === 0) {
+    if (zip.encrypted) alert('Password-protected ZIP files are not supported. Please unpack the ZIP first (e.g. with Zip-It).');
+    else if (zip.count) alert('The ZIP file contains no images.');
+    else if (!all.some(isZipFile)) alert('Please choose image files or a ZIP file with images.');
     return;
   }
   processingHint.style.display = 'block';
-  const total = images.length;
+  const total = queue.length;
   let completed = 0;
   let nextIndex = 0;
   processingHint.textContent = `Processing 0 of ${total}…`;
 
   async function worker() {
-    while (nextIndex < images.length) {
-      const file = images[nextIndex++];
+    while (nextIndex < queue.length) {
+      let file = queue[nextIndex++];
+      if (!(file instanceof File)) { // ZIP entry: unpack it now
+        try { file = await extractZipEntry(file); }
+        catch (err) { zip.failed++; completed++; continue; }
+      }
       await processFile(file);
       completed++;
       processingHint.textContent = `Processing ${completed} of ${total}…`;
     }
   }
 
-  const workerCount = Math.min(CONCURRENCY, images.length);
+  const workerCount = Math.min(CONCURRENCY, queue.length);
   await Promise.all(Array.from({ length: workerCount }, worker));
   processingHint.style.display = 'none';
+  if (zip.count) {
+    const notes = [`${zip.found - zip.failed} image${zip.found - zip.failed === 1 ? '' : 's'} loaded from ZIP`];
+    if (zip.skipped) notes.push(`${zip.skipped} other file${zip.skipped === 1 ? '' : 's'} skipped`);
+    if (zip.encrypted) notes.push(`${zip.encrypted} image${zip.encrypted === 1 ? '' : 's'} in password-protected ZIPs skipped`);
+    if (zip.failed) notes.push(`${zip.failed} could not be unpacked`);
+    if (zip.encrypted || zip.failed) alert(notes.join('\n')); else showToast(notes.join(' · '));
+  }
   sessScheduleSave();
 }
 
@@ -3219,7 +3350,7 @@ async function inspectGps(item) {
     const el = document.createElement('div');
     el.className = 'item-gps muted small';
     if (has) el.textContent = '📍 GPS location found in the original and kept in the result.';
-    else if (seg) el.textContent = '📍 The original file contains no GPS location. Android may remove it when images are picked from the gallery or dragged out of it – try "Dateien" and pick the file from its folder.';
+    else if (seg) el.textContent = '📍 The original file contains no GPS location. Android may remove it when images are picked from the gallery or dragged out of it – try "Dateien" and pick the file from its folder, or put the images into a ZIP (e.g. with Zip-It) and load the ZIP.';
     else el.textContent = 'The original file contains no EXIF data.';
     item.detailEl.appendChild(el);
   } catch (e) { /* diagnostics are optional */ }

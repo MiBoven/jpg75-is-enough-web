@@ -76,6 +76,7 @@ A tiny, privacy-friendly web app that converts images to JPG at a reduced qualit
   - Images in the list that are byte-identical copies get a small "Identical file" hint
 - **Saved sessions** *(collapsed area above the drop zone, appears after the first session is saved)*: the last 3 sessions are saved automatically – settings, original images, and per-image changes – and can be restored or deleted. Stored only in this browser (IndexedDB), never uploaded. Restoring replaces the current list and continues that session
 - **GPS location check**: the expanded panel of each image shows whether the original file contained a GPS location (kept in the result) or not. Android may strip the location before the browser receives the image (photo picker, drag from the gallery)
+- **ZIP files with images**: choose or drop a `.zip` containing images (in "Dateien" mode on Android; the photo picker can't show ZIPs). The bytes of each image stay untouched, so metadata such as GPS location is kept – unlike images picked straight from the gallery, which Android/browsers often strip. All images in the ZIP are loaded (sub-folders included, folder names are appended to the file name, e.g. `Holiday/Day1/photo.jpg` → `photo_Holiday_Day1.jpg`); other files, `__MACOSX` and hidden entries are skipped. ZIPs are read by a small built-in reader (stored and Deflate, ZIP64; unpacked one image at a time), no library needed. Password-protected ZIPs are not supported – unpack them first (e.g. with Zip-It)
 
 ## How it works
 
