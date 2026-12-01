@@ -352,25 +352,10 @@ updateResizeSubfieldsVisibility();
 
 async function reprocessAll() {
   const items = processed.slice();
-  const total = items.length;
-  let completed = 0;
-  let nextIndex = 0;
-  processingHint.style.display = 'block';
-  processingHint.textContent = `Re-encoding 0 of ${total}…`;
-
-  async function worker() {
-    while (nextIndex < items.length) {
-      const p = items[nextIndex++];
-      await reencodeItem(p);
-      completed++;
-      processingHint.textContent = `Re-encoding ${completed} of ${total}…`;
-    }
-  }
-
-  const workerCount = Math.min(CONCURRENCY, items.length);
-  await Promise.all(Array.from({ length: workerCount }, worker));
+  const prog = startProgress('Re-encoding', items.length);
+  await runPool(items, (p) => p.file.size, (p) => reencodeItem(p), (n) => prog.set(n));
   updateAllNames(); // in case the pattern uses $Q, which just changed
-  processingHint.style.display = 'none';
+  prog.finish();
 }
 
 async function reencodeItem(p) {
@@ -514,25 +499,12 @@ function exportName(p, format) {
 
 async function runExport(format, onFile) {
   const items = processed.slice();
-  const total = items.length;
-  let completed = 0;
-  let nextIndex = 0;
-  processingHint.style.display = 'block';
-  processingHint.textContent = `Exporting 0 of ${total}…`;
-
-  async function worker() {
-    while (nextIndex < items.length) {
-      const p = items[nextIndex++];
-      const blob = await buildExportBlob(p, format);
-      onFile(exportName(p, format), blob, p);
-      completed++;
-      processingHint.textContent = `Exporting ${completed} of ${total}…`;
-    }
-  }
-
-  const workerCount = Math.min(CONCURRENCY, items.length);
-  await Promise.all(Array.from({ length: workerCount }, worker));
-  processingHint.style.display = 'none';
+  const prog = startProgress('Exporting', items.length);
+  await runPool(items, (p) => p.file.size, async (p) => {
+    const blob = await buildExportBlob(p, format);
+    onFile(exportName(p, format), blob, p);
+  }, (n) => prog.set(n));
+  prog.finish();
 }
 
 // ---------- Minimal ZIP writer (no external library) ----------
@@ -556,15 +528,15 @@ class SimpleZip {
   constructor() { this.entries = []; }
   // date (optional): used for the file's timestamps inside the ZIP (modified, accessed, created)
   file(name, blob, date) { this.entries.push({ name, blob, date: date instanceof Date && !isNaN(date) ? date : new Date() }); }
-  async generate() {
+  async generate(onProgress) {
     if (this.entries.length > 65535) throw new Error('Too many files for one ZIP (max. 65,535).');
     const enc = new TextEncoder();
     const body = [], central = [];
-    let offset = 0;
+    let offset = 0, lastYield = performance.now(), n = 0;
     for (const e of this.entries) {
-      const data = new Uint8Array(await e.blob.arrayBuffer());
+      const crc = crc32(new Uint8Array(await e.blob.arrayBuffer())); // bytes are only needed for the checksum, then released
       const nameBytes = enc.encode(e.name);
-      const crc = crc32(data);
+      const size = e.blob.size;
       // Classic DOS timestamp (local time, 2 s precision; valid 1980-2107)
       const d = e.date;
       const y = Math.min(2107, Math.max(1980, d.getFullYear()));
@@ -589,18 +561,21 @@ class SimpleZip {
       const lh = new DataView(new ArrayBuffer(30));
       lh.setUint32(0, 0x04034b50, true); lh.setUint16(4, 20, true); lh.setUint16(6, 0x0800, true); // bit 11 = UTF-8 names
       lh.setUint16(8, 0, true); lh.setUint16(10, dosTime, true); lh.setUint16(12, dosDate, true);
-      lh.setUint32(14, crc, true); lh.setUint32(18, data.length, true); lh.setUint32(22, data.length, true);
+      lh.setUint32(14, crc, true); lh.setUint32(18, size, true); lh.setUint32(22, size, true);
       lh.setUint16(26, nameBytes.length, true); lh.setUint16(28, extraLocal.length, true);
       const ch = new DataView(new ArrayBuffer(46));
       ch.setUint32(0, 0x02014b50, true); ch.setUint16(4, 20, true); ch.setUint16(6, 20, true); ch.setUint16(8, 0x0800, true);
       ch.setUint16(10, 0, true); ch.setUint16(12, dosTime, true); ch.setUint16(14, dosDate, true);
-      ch.setUint32(16, crc, true); ch.setUint32(20, data.length, true); ch.setUint32(24, data.length, true);
+      ch.setUint32(16, crc, true); ch.setUint32(20, size, true); ch.setUint32(24, size, true);
       ch.setUint16(28, nameBytes.length, true); ch.setUint16(30, extraCentral.length, true); // comment, disk, attributes stay 0
       ch.setUint32(42, offset, true);
-      body.push(lh.buffer, nameBytes, extraLocal, data);
+      body.push(lh.buffer, nameBytes, extraLocal, e.blob); // the Blob itself, not a copy
       central.push(ch.buffer, nameBytes, extraCentral);
-      offset += 30 + nameBytes.length + extraLocal.length + data.length;
+      offset += 30 + nameBytes.length + extraLocal.length + size;
       if (offset > 0xFFFFFFFF) throw new Error('The ZIP would exceed 4 GB – please download in smaller batches.');
+      n++;
+      if (onProgress) onProgress(n);
+      if (performance.now() - lastYield > 50) { await tick(); lastYield = performance.now(); }
     }
     const cdSize = central.reduce((n, b) => n + (b.byteLength ?? b.length), 0);
     const end = new DataView(new ArrayBuffer(22));
@@ -759,14 +734,16 @@ exportZipBtn.addEventListener('click', async () => {
     usedNames.add(finalName);
     zip.file(finalName, blob, p.dateObj);
   });
+  const prog = startProgress('Packing ZIP', zip.entries.length);
   let content;
-  try { content = await zip.generate(); }
-  catch (err) { alert(err.message); return; }
+  try { content = await zip.generate((n) => prog.set(n)); }
+  catch (err) { prog.finish(); alert(err.message); return; }
   const url = URL.createObjectURL(content);
   const a = document.createElement('a');
   a.href = url;
   a.download = zipFileName();
   a.click();
+  prog.finish(`ZIP ready – ${zip.entries.length} files`);
 });
 
 // ---------- Rename toggle ----------
@@ -999,10 +976,121 @@ function formatSize(bytes) {
 
 const processingHint = document.getElementById('processingHint');
 
-// A small worker pool: several images decode/encode at once (fast), but not
-// so many that memory/CPU get overwhelmed on mobile (which caused the
-// freezes/crashes in 1.0.6 and earlier).
-const CONCURRENCY = 3;
+// ---------- Speed: parallelism adapts to the device ----------
+// Several images decode/encode at once. How many depends on the CPU cores
+// and memory of the device (and on the size of the files in flight), so
+// strong desktops are fast while weak phones stay stable (the fixed pool of 3
+// was safe but slow on big machines).
+const IS_TOUCH = window.matchMedia('(pointer: coarse)').matches;
+function autoConcurrency() {
+  const cores = navigator.hardwareConcurrency || 4;
+  const mem = navigator.deviceMemory || 4; // GB; not reported by Safari/Firefox
+  let n = Math.floor(cores / 2);           // decoding/encoding already use extra threads
+  n = Math.min(n, IS_TOUCH ? (mem >= 6 ? 4 : 3) : 8);
+  if (mem <= 2) n = Math.min(n, 2);
+  return Math.max(2, n);
+}
+const CONCURRENCY = autoConcurrency();
+const POOL_BYTE_BUDGET = (IS_TOUCH ? 60 : 200) * 1024 * 1024; // max. size of source files processed at the same time
+
+// Runs task(item) for all items with at most CONCURRENCY in parallel and
+// POOL_BYTE_BUDGET bytes in flight (at least one item always runs).
+function runPool(items, sizeOf, task, onDone) {
+  return new Promise(resolve => {
+    if (!items.length) { resolve(); return; }
+    let next = 0, inFlight = 0, bytes = 0, done = 0;
+    const pump = () => {
+      while (next < items.length && inFlight < CONCURRENCY) {
+        const item = items[next];
+        const size = sizeOf(item) || 0;
+        if (inFlight > 0 && bytes + size > POOL_BYTE_BUDGET) break;
+        next++; inFlight++; bytes += size;
+        Promise.resolve().then(() => task(item)).catch(() => {}).then(() => {
+          inFlight--; bytes -= size; done++;
+          if (onDone) onDone(done);
+          if (done === items.length) resolve(); else pump();
+        });
+      }
+    };
+    pump();
+  });
+}
+
+// ---------- Progress display with remaining time ----------
+function fmtDuration(ms) {
+  const s = Math.max(1, Math.round(ms / 1000));
+  if (s < 60) return `${s} s`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m} min ${s % 60} s`;
+  return `${Math.floor(m / 60)} h ${m % 60} min`;
+}
+// Keeps the screen on while work is running (phones); released when done.
+let wakeLock = null, wakeCount = 0;
+async function keepAwake(on) {
+  try {
+    wakeCount = Math.max(0, wakeCount + (on ? 1 : -1));
+    if (wakeCount > 0 && !wakeLock && navigator.wakeLock) {
+      wakeLock = await navigator.wakeLock.request('screen');
+      wakeLock.addEventListener('release', () => { wakeLock = null; });
+    } else if (wakeCount === 0 && wakeLock) {
+      await wakeLock.release();
+      wakeLock = null;
+    }
+  } catch (e) { wakeLock = null; /* optional feature */ }
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && wakeCount > 0 && !wakeLock) { wakeCount--; keepAwake(true); }
+});
+
+let progressToken = 0;
+function startProgress(label, total) {
+  const token = ++progressToken;
+  const t0 = performance.now();
+  let lastPaint = 0;
+  if (!processingHint.querySelector('.ph-text')) {
+    processingHint.innerHTML = '<span class="ph-text"></span><span class="ph-bar"><span class="ph-fill"></span></span><span class="ph-note"></span>';
+  }
+  const textEl = processingHint.querySelector('.ph-text');
+  const fillEl = processingHint.querySelector('.ph-fill');
+  const noteEl = processingHint.querySelector('.ph-note');
+  processingHint.style.display = 'block';
+  processingHint.classList.remove('done');
+  noteEl.textContent = total >= 20 ? 'Keep this tab open while it runs.' : '';
+  keepAwake(true);
+  const paint = (n) => {
+    const elapsed = performance.now() - t0;
+    let txt = `${label} ${n} of ${total}…`;
+    if (n >= 2 && elapsed > 2500 && n < total) {
+      const sec = elapsed / n * (total - n) / 1000;
+      txt += ` · about ${sec < 60 ? Math.max(5, Math.round(sec / 5) * 5) + ' s' : fmtDuration(sec * 1000)} left`;
+    }
+    textEl.textContent = txt;
+    fillEl.style.width = (total ? (n / total) * 100 : 0) + '%';
+  };
+  paint(0);
+  return {
+    set(n) {
+      if (token !== progressToken) return;
+      const now = performance.now();
+      if (n < total && now - lastPaint < 150) return;
+      lastPaint = now;
+      paint(n);
+    },
+    finish(doneText) {
+      keepAwake(false);
+      if (token !== progressToken) return;
+      if (doneText) {
+        fillEl.style.width = '100%';
+        noteEl.textContent = '';
+        textEl.textContent = `✓ ${doneText} (${fmtDuration(performance.now() - t0)})`;
+        processingHint.classList.add('done');
+        setTimeout(() => { if (token === progressToken) processingHint.style.display = 'none'; }, 6000);
+      } else {
+        processingHint.style.display = 'none';
+      }
+    }
+  };
+}
 
 async function handleFiles(files) {
   const all = Array.from(files);
@@ -1023,28 +1111,22 @@ async function handleFiles(files) {
     else if (!all.some(isZipFile)) alert('Please choose image files or a ZIP file with images.');
     return;
   }
-  processingHint.style.display = 'block';
   const total = queue.length;
-  let completed = 0;
-  let nextIndex = 0;
-  processingHint.textContent = `Processing 0 of ${total}…`;
-
-  async function worker() {
-    while (nextIndex < queue.length) {
-      let file = queue[nextIndex++];
-      if (!(file instanceof File)) { // ZIP entry: unpack it now
-        try { file = await extractZipEntry(file); }
-        catch (err) { zip.failed++; completed++; continue; }
+  const prog = startProgress('Processing', total);
+  await runPool(
+    queue,
+    (item) => item instanceof File ? item.size : item.compSize * 2,
+    async (item) => {
+      let file = item;
+      if (!(item instanceof File)) { // ZIP entry: unpack it now
+        try { file = await extractZipEntry(item); }
+        catch (err) { zip.failed++; return; }
       }
       await processFile(file);
-      completed++;
-      processingHint.textContent = `Processing ${completed} of ${total}…`;
-    }
-  }
-
-  const workerCount = Math.min(CONCURRENCY, queue.length);
-  await Promise.all(Array.from({ length: workerCount }, worker));
-  processingHint.style.display = 'none';
+    },
+    (n) => prog.set(n)
+  );
+  prog.finish(`${total} image${total === 1 ? '' : 's'} processed`);
   if (zip.count) {
     const notes = [`${zip.found - zip.failed} image${zip.found - zip.failed === 1 ? '' : 's'} loaded from ZIP`];
     if (zip.skipped) notes.push(`${zip.skipped} other file${zip.skipped === 1 ? '' : 's'} skipped`);
@@ -1862,14 +1944,16 @@ allBtn.addEventListener('click', async () => {
     usedNames.add(name);
     zip.file(name, p.blob, p.dateObj);
   });
+  const prog = startProgress('Packing ZIP', zip.entries.length);
   let content;
-  try { content = await zip.generate(); }
-  catch (err) { alert(err.message); return; }
+  try { content = await zip.generate((n) => prog.set(n)); }
+  catch (err) { prog.finish(); alert(err.message); return; }
   const url = URL.createObjectURL(content);
   const a = document.createElement('a');
   a.href = url;
   a.download = zipFileName();
   a.click();
+  prog.finish(`ZIP ready – ${zip.entries.length} files`);
 });
 
 // ======================================================================
@@ -2729,7 +2813,8 @@ async function cmpDecode(file) {
   try { return await createImageBitmap(file, { imageOrientation: 'from-image' }); }
   catch (e) { return await createImageBitmap(file); }
 }
-const tick = () => new Promise(r => setTimeout(r));
+// Yields to the browser without setTimeout (timers are throttled to 1/s in background tabs)
+const tick = () => new Promise(r => { const c = new MessageChannel(); c.port1.onmessage = () => { c.port1.close(); r(); }; c.port2.postMessage(0); });
 
 async function cmpPixelHash(bmp) {
   const w = bmp.width, h = bmp.height;

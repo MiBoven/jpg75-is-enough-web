@@ -1,5 +1,11 @@
 # Changelog
 
+### 1.17.0 — 2026-12-01 — Automatic speed and progress display
+- Parallel processing now adapts to the device (CPU cores, memory, touch device) instead of a fixed 3, plus a memory budget for files in flight; used for loading, re-encoding and exporting
+- The progress hint is now sticky at the top, with a progress bar and remaining-time estimate ("Processing 120 of 500… · about 40 s left") and a "done in …" message
+- New "Packing ZIP x of y…" progress while building ZIPs (both ZIP buttons); the ZIP writer no longer copies all file data into memory
+- Processing keeps running in minimized windows / other tabs on desktop (no throttled timers in the pipeline); Screen Wake Lock keeps phones awake during work
+
 ### 1.16.0 — 2026-12-01 — Photo date on files in ZIPs
 - Files in "Download all as ZIP" and "Export all as ZIP" now get the photo's date (EXIF capture date, else the original file's date) as modified, accessed and created time instead of the download time; written as ZIP timestamp plus NTFS and Unix extra fields so that unpackers like 7-Zip can restore the creation date
 - Note: single downloads cannot carry a date because browsers always save them with the download time
