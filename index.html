@@ -60,6 +60,7 @@
 </div>
 <button type="button" class="paste-btn mobile-only" id="pasteBtn">📋 Paste image from clipboard</button>
 <p class="segment-hint desktop-only">Or paste from clipboard with Ctrl+V / Cmd+V.</p>
+<p class="muted small meta-tip">💡 Metadata tip: browsers can silently drop data (e.g. GPS location) from images picked directly from a gallery. To keep all metadata, load the images as a <strong>ZIP file</strong>. The file creation date is only kept when you download as <strong>ZIP</strong> (single downloads always get the download time).</p>
 
 <div class="card" id="qualityCard">
   <div class="row">
@@ -330,7 +331,7 @@
 
 <div class="toast" id="toast"></div>
 
-<footer>JPG75 is Enough · v1.17.1</footer>
+<footer>JPG75 is Enough · v1.17.2</footer>
 
 <div class="modal-bg" id="modalCompare">
   <div class="modal modal-wide">
@@ -365,9 +366,10 @@
     </div>
     <div class="modal-body">
       <p><strong>JPG75 is Enough</strong></p>
-      <p class="muted">Version <span id="aboutVersion">1.17.1</span></p>
+      <p class="muted">Version <span id="aboutVersion">1.17.2</span></p>
       <p>Converts images to JPG at reduced quality — entirely in your browser. No files are ever uploaded to a server; everything happens locally on this device.</p>
       <p class="muted small">EXIF metadata (capture date, camera model, orientation, etc.) is preserved through the conversion when the source file has it.</p>
+      <p class="muted small">For complete metadata, load images as a ZIP file – browsers may remove some data (like GPS) from images chosen directly from a gallery. The file creation date is only preserved with "Download all as ZIP".</p>
     </div>
     <button class="close" data-close>Close</button>
   </div>

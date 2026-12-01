@@ -1,5 +1,8 @@
 # Changelog
 
+### 1.17.2 — 2026-12-01 — Metadata tip
+- New hint below the drop zone and in the About dialog: complete metadata (e.g. GPS) is only kept reliably when images are loaded as a ZIP, and the file creation date is only preserved with the ZIP download
+
 ### 1.17.1 — 2026-12-01 — Fix 1 h offset of photo time in ZIPs
 - Photos taken in summer time showed one hour too late in the Windows Explorer after unzipping in winter (Explorer applies the current daylight-saving offset to the ZIP's DOS time); the DOS timestamp is now compensated for this. The exact UTC / NTFS timestamps stay unchanged
 
