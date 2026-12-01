@@ -539,9 +539,13 @@ class SimpleZip {
       const size = e.blob.size;
       // Classic DOS timestamp (local time, 2 s precision; valid 1980-2107)
       const d = e.date;
-      const y = Math.min(2107, Math.max(1980, d.getFullYear()));
-      const dosTime = (d.getHours() << 11) | (d.getMinutes() << 5) | (d.getSeconds() >> 1);
-      const dosDate = ((y - 1980) << 9) | ((d.getMonth() + 1) << 5) | d.getDate();
+      // The Windows Explorer converts the DOS wall-clock time to UTC with the CURRENT daylight-saving offset but
+      // shows it with the offset of the file's own date: a summer photo unzipped in winter would be 1 h late.
+      // So the DOS time is shifted by the difference (programs that read the exact extra fields below are unaffected).
+      const dd = new Date(d.getTime() + (d.getTimezoneOffset() - new Date().getTimezoneOffset()) * 60000);
+      const y = Math.min(2107, Math.max(1980, dd.getFullYear()));
+      const dosTime = (dd.getHours() << 11) | (dd.getMinutes() << 5) | (dd.getSeconds() >> 1);
+      const dosDate = ((y - 1980) << 9) | ((dd.getMonth() + 1) << 5) | dd.getDate();
       // Extra fields: Extended Timestamp (0x5455, Unix) + NTFS (0x000A, incl. creation time)
       const unix = Math.floor(d.getTime() / 1000) >>> 0;
       const ft = (BigInt(d.getTime()) + 11644473600000n) * 10000n; // Windows FILETIME

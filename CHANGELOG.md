@@ -1,5 +1,8 @@
 # Changelog
 
+### 1.17.1 — 2026-12-01 — Fix 1 h offset of photo time in ZIPs
+- Photos taken in summer time showed one hour too late in the Windows Explorer after unzipping in winter (Explorer applies the current daylight-saving offset to the ZIP's DOS time); the DOS timestamp is now compensated for this. The exact UTC / NTFS timestamps stay unchanged
+
 ### 1.17.0 — 2026-12-01 — Automatic speed and progress display
 - Parallel processing now adapts to the device (CPU cores, memory, touch device) instead of a fixed 3, plus a memory budget for files in flight; used for loading, re-encoding and exporting
 - The progress hint is now sticky at the top, with a progress bar and remaining-time estimate ("Processing 120 of 500… · about 40 s left") and a "done in …" message
