@@ -1,5 +1,11 @@
 # Changelog
 
+### 1.18.0 — 2026-12-01 — Multi-core processing and image counter
+- Decoding, resizing, encoding, EXIF copy and thumbnails now run in **Web Workers** (OffscreenCanvas) on all CPU cores instead of the main thread; automatic fallback to the old path if unsupported or when a watermark is active
+- Number of parallel jobs now uses cores − 1 with workers (up to 12 on desktops, 2–4 on phones)
+- New counter above the list: number of images and total size before → after
+- Output is byte-identical in size to 1.17.x in tests; in a 2-core test environment loading was ~15–25 % faster, more cores gain more
+
 ### 1.17.2 — 2026-12-01 — Metadata tip
 - New hint below the drop zone and in the About dialog: complete metadata (e.g. GPS) is only kept reliably when images are loaded as a ZIP, and the file creation date is only preserved with the ZIP download
 

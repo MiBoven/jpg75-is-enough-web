@@ -381,3 +381,5 @@ footer { text-align: center; color: var(--text-secondary); font-size: 12px; marg
 .processing-hint.done .ph-bar { display: none; }
 
 .meta-tip { margin: 0 0 14px; text-align: center; line-height: 1.4; }
+
+.list-summary { margin: 0 0 10px; font-size: 14px; font-weight: 600; text-align: center; color: var(--text); }

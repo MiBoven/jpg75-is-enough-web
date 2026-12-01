@@ -355,6 +355,7 @@ async function reprocessAll() {
   const prog = startProgress('Re-encoding', items.length);
   await runPool(items, (p) => p.file.size, (p) => reencodeItem(p), (n) => prog.set(n));
   updateAllNames(); // in case the pattern uses $Q, which just changed
+  updateListSummary();
   prog.finish();
 }
 
@@ -382,6 +383,7 @@ async function reencodeItem(p) {
 async function rotateItem(p) {
   p.rotation = (p.rotation + 90) % 360;
   await reencodeItem(p);
+  updateListSummary();
 }
 
 // ---------- Export (PNG/WebP) settings ----------
@@ -989,8 +991,9 @@ const IS_TOUCH = window.matchMedia('(pointer: coarse)').matches;
 function autoConcurrency() {
   const cores = navigator.hardwareConcurrency || 4;
   const mem = navigator.deviceMemory || 4; // GB; not reported by Safari/Firefox
-  let n = Math.floor(cores / 2);           // decoding/encoding already use extra threads
-  n = Math.min(n, IS_TOUCH ? (mem >= 6 ? 4 : 3) : 8);
+  // With Web Workers each task is one thread of its own; keep one core free for the page
+  let n = (typeof OffscreenCanvas !== 'undefined' && typeof Worker !== 'undefined') ? cores - 1 : Math.floor(cores / 2);
+  n = Math.min(n, IS_TOUCH ? (mem >= 6 ? 4 : 3) : 12);
   if (mem <= 2) n = Math.min(n, 2);
   return Math.max(2, n);
 }
@@ -1374,6 +1377,7 @@ async function loadSource(file) {
   return { drawable: img, width: img.width, height: img.height, close: () => {} };
 }
 
+function makeCanvas(w, h) { const c = document.createElement('canvas'); c.width = w; c.height = h; return c; }
 const THUMB_SIZE = 64;
 const ANTHRACITE = '#2b2b2b';
 
@@ -1393,25 +1397,42 @@ function containRatioBox(srcW, srcH, ratio) {
   return { w: Math.round(w), h: Math.round(h) };
 }
 
-function computeResizeTarget(srcW, srcH) {
-  if (!resizeEnabled.checked) return null;
-  const mode = resizeModeToggle.querySelector('.seg-btn.active').dataset.mode;
+// Snapshot of the resize settings (plain data, so a Web Worker can use it too)
+function getResizeConfig() {
+  return {
+    enabled: resizeEnabled.checked,
+    mode: resizeModeToggle.querySelector('.seg-btn.active').dataset.mode,
+    pct: parseFloat(resizePercentLabel.value),
+    preset: resizePreset.value,
+    dpi: parseInt(resizeDpi.value),
+    wIn: parseInt(resizeWidth.value),
+    hIn: parseInt(resizeHeight.value),
+    lock: resizeLockRatio.checked,
+    fitMode: resizeFitToggle.querySelector('.seg-btn.active').dataset.fit,
+    fillMode: resizeFillToggle.querySelector('.seg-btn.active').dataset.fill
+  };
+}
+function computeResizeTarget(srcW, srcH) { return computeResizeTargetFrom(getResizeConfig(), srcW, srcH); }
+
+function computeResizeTargetFrom(cfg, srcW, srcH) {
+  if (!cfg.enabled) return null;
+  const mode = cfg.mode;
 
   if (mode === 'percent') {
-    const pct = (parseFloat(resizePercentLabel.value) || 100) / 100;
+    const pct = (cfg.pct || 100) / 100;
     return { w: Math.max(1, Math.round(srcW * pct)), h: Math.max(1, Math.round(srcH * pct)), fit: 'scale' };
   }
 
   if (mode === 'preset') {
-    if (!resizePreset.value) return null;
-    const [kind, dims] = resizePreset.value.split(':');
+    if (!cfg.preset) return null;
+    const [kind, dims] = cfg.preset.split(':');
     const [a, b] = dims.split('x').map(Number);
-    const fitMode = resizeFitToggle.querySelector('.seg-btn.active').dataset.fit;
-    const fillMode = resizeFillToggle.querySelector('.seg-btn.active').dataset.fill;
+    const fitMode = cfg.fitMode;
+    const fillMode = cfg.fillMode;
     const fit = fitMode === 'crop' ? 'cover' : 'contain';
 
     if (kind === 'print' || kind === 'fixed') {
-      const cmToPx = parseInt(resizeDpi.value) / 2.54;
+      const cmToPx = (cfg.dpi || 300) / 2.54;
       let w = kind === 'print' ? Math.round(a * cmToPx) : a;
       let h = kind === 'print' ? Math.round(b * cmToPx) : b;
       // Photo print sizes auto-orient to match the image (a 9×13 print
@@ -1434,10 +1455,10 @@ function computeResizeTarget(srcW, srcH) {
   }
 
   // Pixel mode
-  const wIn = parseInt(resizeWidth.value) || null;
-  const hIn = parseInt(resizeHeight.value) || null;
+  const wIn = cfg.wIn || null;
+  const hIn = cfg.hIn || null;
 
-  if (resizeLockRatio.checked) {
+  if (cfg.lock) {
     if (wIn && hIn) {
       const scale = Math.min(wIn / srcW, hIn / srcH);
       return { w: Math.max(1, Math.round(srcW * scale)), h: Math.max(1, Math.round(srcH * scale)), fit: 'scale' };
@@ -1448,14 +1469,18 @@ function computeResizeTarget(srcW, srcH) {
   }
 
   if (!wIn || !hIn) return null; // an exact box needs both sides when ratio isn't locked
-  const fitMode = resizeFitToggle.querySelector('.seg-btn.active').dataset.fit; // 'crop' | 'fit'
-  const fillMode = resizeFillToggle.querySelector('.seg-btn.active').dataset.fill; // 'white' | 'black' | 'blur'
+  const fitMode = cfg.fitMode; // 'crop' | 'fit'
+  const fillMode = cfg.fillMode; // 'white' | 'black' | 'blur'
   return { w: wIn, h: hIn, fit: fitMode === 'crop' ? 'cover' : 'contain', fill: fillMode };
 }
 
 function buildResizedCanvas(source) {
-  const target = computeResizeTarget(source.width, source.height);
-  const canvas = document.createElement('canvas');
+  return renderResized(source, computeResizeTarget(source.width, source.height));
+}
+
+// Works on a normal canvas and on an OffscreenCanvas (Web Worker) alike
+function renderResized(source, target) {
+  const canvas = makeCanvas(1, 1);
 
   if (!target) {
     canvas.width = source.width;
@@ -1521,9 +1546,7 @@ function rotateSource(source, angleDeg) {
   const angle = ((angleDeg % 360) + 360) % 360;
   if (angle === 0) return source;
   const swapped = angle % 180 !== 0;
-  const canvas = document.createElement('canvas');
-  canvas.width = swapped ? source.height : source.width;
-  canvas.height = swapped ? source.width : source.height;
+  const canvas = makeCanvas(swapped ? source.height : source.width, swapped ? source.width : source.height);
   const ctx = canvas.getContext('2d');
   ctx.translate(canvas.width / 2, canvas.height / 2);
   ctx.rotate(angle * Math.PI / 180);
@@ -1531,11 +1554,104 @@ function rotateSource(source, angleDeg) {
   return { drawable: canvas, width: canvas.width, height: canvas.height, close: () => {} };
 }
 
+// ---------- Web Workers: decode / resize / encode on all CPU cores ----------
+// The heavy work (decoding, resizing, JPG encoding, EXIF copy, thumbnail) runs in
+// Web Workers with an OffscreenCanvas, so several CPU cores are really used and
+// the page stays responsive. Needs no extra file: the worker code is assembled
+// from the same functions the main thread uses. Anything the worker can't do
+// (watermark, no OffscreenCanvas support) falls back to the main-thread path.
+const WORKERS_OK = typeof Worker !== 'undefined' && typeof OffscreenCanvas !== 'undefined' &&
+  typeof createImageBitmap === 'function' && typeof OffscreenCanvas.prototype.convertToBlob === 'function';
+let workersBroken = false, workerFailures = 0, workerSuccesses = 0;
+let workerUrl = null;
+const workerPool = [], workerIdle = [], workerWaiters = [];
+
+function buildWorkerSource() {
+  const fns = [readBytes, getExifSegment, insertExifSegment, patchExif, coverRatioBox, containRatioBox,
+    computeResizeTargetFrom, renderResized, rotateSource].map(f => f.toString()).join('\n');
+  return `'use strict';
+const ANTHRACITE = ${JSON.stringify(ANTHRACITE)};
+const THUMB_SIZE = ${THUMB_SIZE};
+function makeCanvas(w, h) { return new OffscreenCanvas(w, h); }
+${fns}
+self.onmessage = async (e) => {
+  const { file, rotation, cfg, quality } = e.data;
+  try {
+    const bmp = await createImageBitmap(file, { imageOrientation: 'from-image' });
+    const originalWidth = bmp.width, originalHeight = bmp.height;
+    const rotated = rotateSource({ drawable: bmp, width: bmp.width, height: bmp.height }, rotation);
+    const canvas = renderResized(rotated, computeResizeTargetFrom(cfg, rotated.width, rotated.height));
+    bmp.close();
+    let blob = await canvas.convertToBlob({ type: 'image/jpeg', quality });
+    const exif = await getExifSegment(file);
+    if (exif) { patchExif(exif, canvas.width, canvas.height); blob = await insertExifSegment(blob, exif); }
+    const k = Math.min(1, THUMB_SIZE / Math.max(canvas.width, canvas.height));
+    const tw = Math.max(1, Math.round(canvas.width * k)), th = Math.max(1, Math.round(canvas.height * k));
+    const tc = new OffscreenCanvas(tw, th);
+    tc.getContext('2d').drawImage(canvas, 0, 0, tw, th);
+    const thumbBlob = await tc.convertToBlob({ type: 'image/jpeg', quality: 0.6 });
+    self.postMessage({ ok: true, blob, thumbBlob, originalWidth, originalHeight, outputWidth: canvas.width, outputHeight: canvas.height });
+  } catch (err) {
+    self.postMessage({ ok: false, error: String(err && err.message || err) });
+  }
+};`;
+}
+
+function acquireWorker() {
+  return new Promise((resolve) => {
+    if (workerIdle.length) { resolve(workerIdle.pop()); return; }
+    if (workerPool.length < CONCURRENCY) {
+      if (!workerUrl) workerUrl = URL.createObjectURL(new Blob([buildWorkerSource()], { type: 'text/javascript' }));
+      const w = new Worker(workerUrl);
+      workerPool.push(w);
+      resolve(w);
+      return;
+    }
+    workerWaiters.push(resolve);
+  });
+}
+function releaseWorker(w) {
+  const next = workerWaiters.shift();
+  if (next) next(w); else workerIdle.push(w);
+}
+function dropWorker(w) {
+  try { w.terminate(); } catch (e) {}
+  const i = workerPool.indexOf(w); if (i >= 0) workerPool.splice(i, 1);
+  const waiter = workerWaiters.shift(); // a waiting job may now create a fresh worker
+  if (waiter) acquireWorker().then(waiter);
+}
+
+async function runInWorker(file, rotation, quality) {
+  const w = await acquireWorker();
+  let ok = false;
+  try {
+    const result = await new Promise((resolve, reject) => {
+      w.onmessage = (e) => (e.data.ok ? resolve(e.data) : reject(new Error(e.data.error)));
+      w.onerror = (ev) => reject(new Error(ev.message || 'worker error'));
+      w.postMessage({ file, rotation, cfg: getResizeConfig(), quality });
+    });
+    ok = true; workerSuccesses++;
+    return result;
+  } finally {
+    w.onmessage = w.onerror = null;
+    if (ok) releaseWorker(w); else dropWorker(w);
+  }
+}
+
 // ---------- Shared output pipeline (resize + rotate + encode + EXIF) ----------
 // Used for the initial conversion, live re-encodes when Quality/Resize
 // change, and single-image rotation — always re-decoding from the original
 // file, never compounding loss on top of a previous JPG output.
 async function buildOutput(file, rotation, useWatermark = true) {
+  if (WORKERS_OK && !workersBroken && !(useWatermark && watermarkActive())) {
+    try {
+      return await runInWorker(file, rotation, parseInt(qualitySlider.value) / 100);
+    } catch (err) {
+      // Unreadable image or worker problem: try the classic main-thread path below
+      // (which reports unreadable images); after repeated failures workers are switched off.
+      if (++workerFailures >= 5 && workerFailures > workerSuccesses / 10) workersBroken = true;
+    }
+  }
   const source = await loadSource(file);
   const originalWidth = source.width;
   const originalHeight = source.height;
@@ -1586,6 +1702,18 @@ async function processFile(file) {
   addItem(file, output.blob, thumbUrl, baseName, index, dateObj, qualityPercent, output.originalWidth, output.originalHeight, output.outputWidth, output.outputHeight);
 }
 
+function updateListSummary() {
+  const el = document.getElementById('listSummary');
+  if (!el) return;
+  const n = processed.length;
+  if (!n) { el.style.display = 'none'; return; }
+  const before = processed.reduce((a, p) => a + (p.originalSize || 0), 0);
+  const after = processed.reduce((a, p) => a + (p.blob ? p.blob.size : 0), 0);
+  const saved = before ? Math.round((1 - after / before) * 100) : 0;
+  el.textContent = `${n.toLocaleString()} image${n === 1 ? '' : 's'} in the list · ${formatSize(before)} → ${formatSize(after)}${before ? ` (${saved >= 0 ? '−' : '+'}${Math.abs(saved)}%)` : ''}`;
+  el.style.display = 'block';
+}
+
 function updateBulkButtons() {
   const showBulk = processed.length > 1 ? 'block' : 'none';
   const showAny = processed.length > 0 ? 'block' : 'none';
@@ -1595,6 +1723,7 @@ function updateBulkButtons() {
   resetAllBtn.style.display = showAny;
   exportAllBtn.style.display = showAny;
   exportZipBtn.style.display = showBulk;
+  updateListSummary();
   updateResizeInfo();
 }
 
