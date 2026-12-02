@@ -1,0 +1,9 @@
+{
+  "name": "JPG75 is Enough",
+  "subdomain": "jpg75.michels.world",
+  "tagline": "And enough is enough.",
+  "description": "Bildkonverter zu JPG mit einstellbarer Qualität, Resize-Presets, Umbenennungs-Mustern, Wasserzeichen, PNG/WebP-Export, Bildvergleich (Checksums/Pixel-Diff) und gespeicherten Sessions – alles rein im Browser, kein Upload.",
+  "icon": "/logo.png",
+  "version": "1.18.0",
+  "tags": ["bilder", "jpg", "konverter"]
+}
